@@ -1,0 +1,119 @@
+import unittest
+from types import SimpleNamespace
+
+from livestage.comparison import compare
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_keep_unfinished_and_zero_grades_and_the_other_agent(self):
+        reference = SimpleNamespace(
+            digest="approved",
+            kind="browser",
+            rows=[dict(id=str(i), arm="typed") for i in range(3)],
+            snapshot=lambda: dict(samples=[dict(skydive=True) for _ in range(3)], performance={}),
+        )
+        records = {
+            f"typed/{i}": dict(trace=f"{i:064x}", raw=v, done=v is not None, elapsed_ms=i)
+            for i, v in enumerate((1, 0, None))
+        }
+        section = dict(baseline="approved", records=records)
+        result = compare(reference, section)
+        self.assertEqual([r["freefall"] for r in result["samples"]], [True, False, False])
+        self.assertTrue(all(r["skydive"] for r in result["samples"]))
+        self.assertEqual(result["performance"]["freefall"]["times"]["typed"]["n"], 3)
+        with self.assertRaises(ValueError):
+            compare(reference, dict(section, baseline="changed"))
+        with self.assertRaises(ValueError):
+            compare(reference, dict(section, records={**records, "typed/1": records["typed/0"]}))
+        records["typed/3"] = records.pop("typed/2")
+        with self.assertRaises(ValueError):
+            compare(reference, section)
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile, runpy
+        from pathlib import Path
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.api = runpy.run_path(
+            str(Path(__file__).resolve().parents[1] / "scripts/export-freefall.py")
+        )
+
+    def test_intact_old_browser_cache_requires_exact_review(self):
+        import json
+        from harness.record_io import canonical_json_sha256 as sha
+
+        path = self.root / "case.json"
+        row = dict(revision="old", binding=sha(["old", {}, "a", "input"]), result=dict(done=True))
+        row["digest"] = sha(row, allow_nan=False)
+        path.write_text(json.dumps(row))
+        cached = self.api["cached"]
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            cached(path, {}, "a", "input", "new")
+        self.assertEqual(cached(path, {}, "a", "input", "new", row["digest"])[0], row["result"])
+
+    def test_mac_recovery_requires_reviewed_digest_or_current_executor(self):
+        import hashlib, json, runpy
+        from pathlib import Path
+
+        folder = self.root / "mac/lookup/freefall"
+        folder.mkdir(parents=True)
+        profile = runpy.run_path(str(Path(self.api["__file__"]).parent / "desktop/remote.py"))[
+            "build_profile"
+        ]("lookup", "freefall", official=True)
+        profile["code"]["remote.py"] = "old"
+        row = dict(
+            id="a",
+            task="task",
+            profile=profile,
+            actions=[],
+            metrics=dict(capture=dict(kept=1), confirmations=[], unsupported=[]),
+            status="done",
+            score=0,
+        )
+        row["digest"] = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        (folder / "a.json").write_text(json.dumps(row))
+        s = SimpleNamespace(
+            kind="desktop", rows=[dict(id="a", done=True, edition="lookup-1", digest="task")]
+        )
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            list(self.api["mac"]([self.root], s, {}))
+        self.assertEqual(next(self.api["mac"]([self.root], s, {"a": row["digest"]}))[1]["grade"], 0)
+
+    def test_completed_levels_do_not_override_failed_input_or_missing_end(self):
+        import json
+        from livestage.game_session import check_log, session_digest
+
+        folder = self.root / "game"
+        folder.mkdir()
+        (folder / "record.json").write_text(
+            json.dumps([dict(levels=[dict(state="timeout"), dict(state="giveup")] * 25)])
+        )
+        for file in ["profile.json", "index.html", "runner.py"]:
+            (folder / file).write_text("{}")
+        pages = [dict(kind="page", frames=29), dict(kind="event")]
+        end = dict(kind="end", saved=1)
+
+        def log(items):
+            (folder / "log.jsonl").write_text("\n".join(map(json.dumps, items)))
+
+        for items in [
+            pages,
+            pages + [dict(kind="event_error"), end],
+            [pages[0], end],
+            [pages[1], end],
+        ]:
+            log(items)
+            with self.assertRaises(RuntimeError):
+                list(self.api["game"](self.root))
+        log(pages + [end])
+        check_log(folder)
+        with self.assertRaisesRegex(ValueError, "Unverified"):
+            list(self.api["game"](self.root))
+        (folder / "completed.sha256").write_text(session_digest(folder))
+        log(pages + pages + [end])
+        with self.assertRaisesRegex(ValueError, "Unverified"):
+            list(self.api["game"](self.root))

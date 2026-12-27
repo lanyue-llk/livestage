@@ -29,12 +29,19 @@ func key(_ code: UInt16, _ flags: CGEventFlags = [], _ value: String = "") {
 func picture() throws -> String {
   let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
   defer { try? FileManager.default.removeItem(at: temp) }
-  let shot = Process()
-  shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-  shot.arguments = ["-x", "-m", "-t", "jpg", temp.path]
-  try shot.run()
-  shot.waitUntilExit()
-  guard shot.terminationStatus == 0 else { exit(3) }
+  // A virtual display can briefly disappear while the guest changes spaces.
+  // Never substitute an old frame or repeat the input that caused the transition.
+  for attempt in 0...2 {
+    let shot = Process()
+    shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    shot.arguments = ["-x", "-m", "-t", "jpg", temp.path]
+    try shot.run()
+    shot.waitUntilExit()
+    if shot.terminationStatus == 0 { break }
+    if attempt == 2 { exit(3) }
+    try? FileManager.default.removeItem(at: temp)
+    usleep(150000)
+  }
   let resize = Process()
   resize.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
   resize.arguments = ["-Z", "1024", "-s", "formatOptions", "70", temp.path]
@@ -64,11 +71,13 @@ while let line = readLine() {
     usleep(300000)
     key(13,[.maskCommand,.maskAlternate])
     usleep(500000)
-  case "close-playback-menu":
-    // QuickTime blocks Apple events while a popup or its submenu is tracking.
+  case "close-playback-menu", "close-editor-menu":
+    // An open menu can block the Apple Events used by a read-only grader.
+    let editors = ["com.apple.Notes", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.iWork.Keynote"]
     for _ in 0..<2 {
       guard let app = NSWorkspace.shared.frontmostApplication,
-        app.bundleIdentifier == "com.apple.QuickTimePlayerX",
+        let bundle = app.bundleIdentifier,
+        (line == "close-playback-menu" ? bundle == "com.apple.QuickTimePlayerX" : editors.contains(bundle)),
         let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
         windows.contains(where: {
           $0[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier &&
@@ -81,12 +90,16 @@ while let line = readLine() {
     let sys = AXUIElementCreateSystemWide()
     var elem: CFTypeRef?
     var role: CFTypeRef?
-    if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-       AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
+    var pid: pid_t = 0
+    var subrole: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
        let el = elem, CFGetTypeID(el) == AXUIElementGetTypeID(),
        AXUIElementCopyAttributeValue(el as! AXUIElement,kAXRoleAttribute as CFString,&role) == .success,
+       AXUIElementGetPid(el as! AXUIElement,&pid) == .success,
+       let app = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier,
        let name = role as? String {
-      print(app + " " + name)
+      AXUIElementCopyAttributeValue(el as! AXUIElement,kAXSubroleAttribute as CFString,&subrole)
+      print(app + " " + ((subrole as? String) == "AXSecureTextField" ? "AXSecureTextField" : name))
     } else { print("unknown") }
     fflush(stdout)
     continue
@@ -96,23 +109,91 @@ while let line = readLine() {
     usleep(300000)
     key(line == "apps" ? 0 : 32, [.maskCommand, .maskShift])
   case "open": key(31, .maskCommand)
-  case "spotlight": key(49, .maskCommand)
+  case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "home": key(115)
+  case "end": key(119)
+  case "linestart": key(123, .maskCommand)
+  case "selectstart": key(123, [.maskCommand, .maskShift])
+  case "selectend": key(124, [.maskCommand, .maskShift])
+  case "lineend": key(124, .maskCommand)
+  case "f10": key(109)
+  case "numberlist":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Notes"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(26,[.maskCommand,.maskShift])
+  case "switchapp": key(48, .maskCommand)
+  case "menubar": key(120, .maskControl)
+  case "navigator", "inspector", "quickopen":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.dt.Xcode"
+    else { print("unavailable"); fflush(stdout); continue }
+    if line == "quickopen" { key(31, [.maskCommand,.maskShift]) }
+    else { key(29, line == "navigator" ? .maskCommand : [.maskCommand,.maskAlternate]) }
+  case "view1", "view2", "view3", "view4":
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.calculator", "com.apple.finder", "com.apple.dt.Xcode"].contains(app)
+    else { print("unavailable"); fflush(stdout); continue }
+    let codes: [String: UInt16] = ["view1":18, "view2":19, "view3":20, "view4":21]
+    key(codes[line]!, .maskCommand)
+  case "helpmenu": key(44,[.maskCommand,.maskShift])
+  case "quickrecord":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.QuickTimePlayerX"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(45,[.maskCommand,.maskControl])
+  case "location":
+    // Spotlight returns before the application finishes taking focus.
+    for _ in 0..<20 {
+      if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Safari" { break }
+      usleep(100000)
+    }
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Safari"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(37,.maskCommand)
+  case "goto":
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.finder", "com.apple.ScriptEditor2", "com.apple.Automator"].contains(app)
+    else { print("unavailable"); fflush(stdout); continue }
+    key(5,[.maskCommand,.maskShift])
+  case "capturepanel": key(23,[.maskCommand,.maskShift])
+  case "stopcapture": key(53,[.maskCommand,.maskControl])
+  case "tab": key(48)
+  case "backtab": key(48, .maskShift)
+  case "space": key(49)
+  case "arrowleft": key(123)
+  case "arrowright": key(124)
+  case "arrowdown": key(125)
+  case "arrowup": key(126)
+  case "cut", "find", "save", "saveas", "new", "undo":
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.Stickies", "com.apple.AddressBook", "com.apple.reminders", "com.apple.Freeform",
+           "com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.finder", "com.apple.Safari", "com.apple.Notes", "com.apple.TextEdit",
+           "com.apple.Preview", "com.apple.iWork.Pages", "com.apple.iWork.Numbers",
+           "com.apple.iWork.Keynote", "com.apple.dt.Xcode"].contains(app) else {
+      print("unavailable"); fflush(stdout); continue
+    }
+    let codes: [String: UInt16] = ["cut":7, "find":3, "save":1, "new":45, "undo":6]
+    if line == "saveas" { key(1,[.maskCommand,.maskShift]) } else { key(codes[line]!, .maskCommand) }
   case "return": key(36)
   case "esc": key(53)
   case "select": key(0, .maskCommand)
   case "delete": key(51)
   case "note-copy", "note-paste":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-      ["com.apple.Safari", "com.apple.Notes", "com.apple.iWork.Keynote", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.dt.Xcode", "com.apple.Preview", "com.apple.TextEdit"].contains(app) else {
+      ["com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.Safari", "com.apple.Notes", "com.apple.iWork.Keynote", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.dt.Xcode", "com.apple.Preview", "com.apple.TextEdit"].contains(app) else {
       print("unavailable"); fflush(stdout); continue
     }
     key(line == "note-copy" ? 8 : 9, .maskCommand)
-  case "preview", "trash", "folder", "copy", "paste":
+  case "folder" where ["com.apple.AddressBook", "com.apple.iWork.Pages", "com.apple.iWork.Keynote", "com.apple.iWork.Numbers"].contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""):
+    key(45,[.maskCommand,.maskShift])
+  case "computer", "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
       print("unavailable"); fflush(stdout); continue
     }
     switch line {
+    case "computer": key(8,[.maskCommand,.maskShift])
+    case "info": key(34, .maskCommand)
+    case "parent": key(126,.maskCommand)
+    case "child": key(125,.maskCommand)
     case "preview": key(49)
     case "trash": key(51,.maskCommand)
     case "folder": key(45,[.maskCommand,.maskShift])
@@ -121,7 +202,13 @@ while let line = readLine() {
     }
   default:
     let args = line.split(separator: " ")
-    if args.count == 5, args[0] == "drag" {
+    if args.count == 5, args[0] == "wheel", let x = Int(args[1]), let y = Int(args[2]),
+       let dx = Int32(args[3]), let dy = Int32(args[4]), (-99...99).contains(dx),
+       (-99...99).contains(dy), (0..<1024).contains(x), (0..<768).contains(y) {
+      CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:CGPoint(x:x,y:y),mouseButton:.left)?.post(tap:.cghidEventTap)
+      usleep(50000)
+      CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:2,wheel1:dy,wheel2:dx,wheel3:0)?.post(tap:.cghidEventTap)
+    } else if args.count == 5, args[0] == "drag" {
       let coords = args.dropFirst().compactMap { Int($0) }
       guard coords.count == 4, coords.enumerated().allSatisfy({ i, v in
         (0..<(i % 2 == 0 ? 1024 : 768)).contains(v)
@@ -173,10 +260,14 @@ while let line = readLine() {
       line.dropFirst(5).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || " .:-".contains($0)) })
     {
       for ch in line.dropFirst(5) { key(0, [], String(ch)) }
-    } else if args.count == 3, ["click","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
+    } else if args.count == 3, ["click","triple","cmdclick","shiftclick","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
       (0..<1024).contains(x), (0..<768).contains(y)
     {
       let pt = CGPoint(x:x,y:y)
+      if args[0] == "cmdclick" || args[0] == "shiftclick" {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+        else { print("unavailable"); fflush(stdout); continue }
+      }
       if args[0]=="move" || args[0]=="right" {
         let events: [CGEventType] = args[0]=="move" ? [.mouseMoved] : [.rightMouseDown,.rightMouseUp]
         for kind in events {
@@ -187,9 +278,11 @@ while let line = readLine() {
         CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:pt,mouseButton:.left)?.post(tap:.cghidEventTap)
         usleep(50000)
         CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:args[0]=="up" ? 300 : -300,wheel2:0,wheel3:0)?.post(tap:.cghidEventTap)
-      } else { for n in 1...(args[0] == "double" ? 2 : 1) {
+      } else { for n in 1...(args[0] == "triple" ? 3 : args[0] == "double" ? 2 : 1) {
         for kind in [CGEventType.leftMouseDown,CGEventType.leftMouseUp] {
           guard let event = CGEvent(mouseEventSource:nil,mouseType:kind,mouseCursorPosition:pt,mouseButton:.left) else {exit(7)}
+          if args[0] == "cmdclick" { event.flags = .maskCommand }
+          if args[0] == "shiftclick" { event.flags = .maskShift }
           event.setIntegerValueField(.mouseEventClickState,value:Int64(n))
           event.post(tap:.cghidEventTap)
           usleep(35000)

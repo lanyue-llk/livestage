@@ -104,10 +104,27 @@ def tasks(root, suite="navigation"):
 
 
 def valid(
-    cmd, *, editor=False, calculator=False, finder=False, lookup=False, authoring=False, web=False
+    cmd, *, editor=False, calculator=False, finder=False, lookup=False, authoring=False, web=False, direct=False, recording=False
 ):
     if not isinstance(cmd, str):
         return False
+    if direct and cmd.startswith(("cmdclick ", "shiftclick ", "triple ")):
+        return valid("click " + cmd.split(" ", 1)[1])
+    if direct and cmd in {"info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
+        return True
+    if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
+        return True
+    if direct and cmd.startswith("wheel "):
+        match = re.fullmatch(r"wheel ([0-9]{1,4}) ([0-9]{1,3}) (-?[0-9]{1,2}) (-?[0-9]{1,2})", cmd)
+        return bool(match and int(match[1]) < 1024 and int(match[2]) < 768)
+    if direct and cmd in {
+        "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
+        "navigator", "inspector", "quickopen",
+        "selectstart", "selectend", "linestart", "lineend", "numberlist", "computer", "home", "end", "f10",
+        "menubar", "view1", "view2", "view3", "view4",
+        "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"
+    }:
+        return True
     if web and cmd.startswith("text "):
         return bool(re.fullmatch(r"text [A-Za-z0-9 .:/%+_=*()^-]{1,256}", cmd))
     if authoring and cmd.startswith("text "):
@@ -1156,6 +1173,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
     await page.context.route_web_socket("**/*", lambda ws: ws.close())
     actions = []
     signin = suite == "signin"
+    recording = task.get("id","").startswith("1ea850")
     pipe = (
         None
         if signin
@@ -1196,6 +1214,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 else cmd.replace("hover ", "click ", 1)
                 if signin and isinstance(cmd, str) and cmd.startswith("hover ")
                 else cmd,
+                direct=metrics is not None and not signin, recording=recording,
                 web=suite == "web" or station,
                 editor=suite == "editor",
                 calculator=calc,
@@ -1211,7 +1230,14 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
             if await page.evaluate("window.done") or closed or time.monotonic() >= deadline:
                 return None
             guest.check_lease()
-            if (station or suite == "workspace") and cmd in ("copy", "paste"):
+            if metrics is not None and signin and cmd.startswith("move "):
+                cmd = cmd.replace("move ", "hover ", 1)
+            if metrics is not None and suite == "transfers" and cmd in ("copy", "paste"):
+                if await asyncio.to_thread(guest.front) != "Finder":
+                    cmd = "note-" + cmd
+            if (station or suite == "workspace" or metrics is not None and suite not in (
+                "finder", "quicktime", "transfers", "assets", "web", "handoff"
+            )) and cmd in ("copy", "paste"):
                 cmd = "note-" + cmd
             if (
                 cmd.startswith("text ")
@@ -1219,7 +1245,9 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 and (station or suite in ("authoring", "web", "workspace"))
             ):
                 front = await asyncio.to_thread(guest.front)
-                if suite == "workspace":
+                if metrics is not None and front == "Calculator" and valid(cmd, calculator=True):
+                    cmd = "math " + cmd[5:]
+                elif suite == "workspace":
                     cmd = workspace_text(front, cmd, task["id"].startswith(("beec16", "dd6491")))
                     if cmd is None:
                         return None
@@ -1361,13 +1389,18 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
 
             async def grab():
                 guest.check_lease()
+                if signin:
+                    async with channel:
+                        return base64.b64decode(await guest.console.picture(), validate=True)
                 camera.stdin.write(b"screen\n")
-                raw=await asyncio.wait_for(camera.stdout.readline(),4)
+                raw=await asyncio.wait_for(camera.stdout.readline(),10)
                 if not raw:
                     raise RuntimeError("Guest capture closed")
                 return base64.b64decode(raw.strip(),validate=True)
 
             async def focus():
+                if signin:
+                    return None
                 async with channel:
                     guest.check_lease()
                     pipe.stdin.write(b"focus\n")
@@ -1379,19 +1412,20 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 return bool(await rpc({"frame":page.main_frame},cmd))
 
             # Typing can occupy the input pipe for seconds. Do not block observation.
-            camera=await asyncio.create_subprocess_exec(
+            camera=None if signin else await asyncio.create_subprocess_exec(
                 "/bin/sh",guest.ssh,"~/livestage/guest",env=ENV,
                 stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,limit=5_000_000)
             try:
                 deadline=time.monotonic()+105
-                status=await direct(task["task"]["en"],grab,send,focus,metrics)
+                status=await direct(task["task"]["en"],grab,send,focus,metrics,recording=recording)
             finally:
-                camera.stdin.close()
-                try:
-                    await asyncio.wait_for(camera.wait(),5)
-                except TimeoutError:
-                    camera.kill()
-                    await camera.wait()
+                if camera:
+                    camera.stdin.close()
+                    try:
+                        await asyncio.wait_for(camera.wait(),5)
+                    except TimeoutError:
+                        camera.kill()
+                        await camera.wait()
         else:
             deadline = time.monotonic() + 105
             status = await free(page, task["task"]["en"])
@@ -1462,10 +1496,10 @@ def build_profile(suite, product, *, official=False):
     if official:
         from livestage.freefall_profile import REV
 
-        if sky or suite=="signin":
-            raise ValueError("Expected logged-in Freefall guest")
+        if sky:
+            raise ValueError("Expected Freefall guest")
         profile.update(version=REV+" "+MODEL,input="guest-direct",decider=MODEL,
-                       fps=4,max_turns=25,max_seconds=100,max_tokens=600)
+                       fps=4,max_turns=25,max_seconds=100,max_tokens=4096)
         for name in ("freefall_mac.py","freefall_profile.py"):
             profile["code"][name]=hashlib.sha256(src.with_name(name).read_bytes()).hexdigest()
     return profile
@@ -1697,6 +1731,8 @@ end tell'""")
             metrics = {} if profile.get("input") == "guest-direct" else None
             status, actions = await drive(browser, guest, task, launcher, suite,metrics=metrics)
         await asyncio.sleep(task["before_grading_delay_seconds"])
+        if metrics is not None and suite in ("notebooks", "notes", "workspace", "dialogs"):
+            guest.call("echo close-editor-menu | ~/livestage/guest")
         if suite == "dock":
             guest.dock_items()
         if suite == "notebooks":
@@ -1788,8 +1824,8 @@ async def main(args):
     src = HERE.parents[1] / "livestage" / "Launcher.swift"
     profile = build_profile(args.suite, args.product)
     if getattr(args,"official",False):
-        if sky or not args.case or args.suite=="signin" or args.prior_profile:
-            raise ValueError("Requires a single disposable logged-in guest with Freefall")
+        if sky or not args.case or args.prior_profile:
+            raise ValueError("Requires a single disposable guest with Freefall")
         profile=build_profile(args.suite,args.product,official=True)
     print("Profile", sign(profile), flush=True)
     with ExitStack() as stack:
@@ -1819,6 +1855,8 @@ async def main(args):
             stack.enter_context(device_lock())
         lease = stack.enter_context(guest_lock(args.ssh.resolve()))
         guest = Guest(args.ssh.resolve(), lease)
+        if getattr(args,"official",False):
+            guest.call("test -d ~/.livestage-new-guest")
         if args.suite in (
             "finder",
             "quicktime",
