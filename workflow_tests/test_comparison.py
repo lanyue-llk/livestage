@@ -32,7 +32,8 @@ class ReleaseTests(unittest.TestCase):
 
 class ExportTests(unittest.TestCase):
     def setUp(self):
-        import tempfile, runpy
+        import runpy
+        import tempfile
         from pathlib import Path
 
         directory = tempfile.TemporaryDirectory()
@@ -42,8 +43,82 @@ class ExportTests(unittest.TestCase):
             str(Path(__file__).resolve().parents[1] / "scripts/export-freefall.py")
         )
 
+    def test_recorded_ubuntu_and_snapshot_round_trip(self):
+        import json
+        from unittest.mock import patch
+
+        from livestage import osworld, osworld_results
+        from livestage.freefall_profile import REV
+        from livestage.osworld_live import PLANNER_POLICY
+
+        keys = ["050", "084"]
+        plan = self.root / "plan.json"
+        plan.write_text("{}")
+        reference = SimpleNamespace(
+            digest="approved",
+            kind="ubuntu",
+            rows=[dict(id=k) for k in keys],
+            snapshot=lambda: dict(samples=[dict(skydive=0.4) for _ in keys], performance={}),
+        )
+        for key in keys:
+            path = self.root / "ubuntu" / "freefall" / key
+            (path / "trace").mkdir(parents=True)
+            row = dict(
+                product="freefall",
+                model="gpt-6-luna",
+                keyboard="guest-v1",
+                interface="direct-v3",
+                decision_policy="brain-deadline",
+                planner_policy=PLANNER_POLICY,
+                execution_host="local",
+                phase_seconds=600,
+                max_tokens=16384,
+                guest_confirmations=0,
+                blank_turns=[],
+                status="step_limit",
+                platform="linux",
+                freefall_revision=REV,
+                decider="openai:gpt-6-luna",
+                observations=[{"kept": 5}],
+                trace="trace",
+                actions=1,
+                seconds=10,
+                score=0.06,
+                display_mode="action_snapshots",
+            )
+            if key != "050":
+                row.update(recordings=[{"file": "desktop.mp4"}], display_mode="live")
+            (path / "result.json").write_text(json.dumps(row))
+            (path / "trace/steps.json").write_text(json.dumps([[1, "click 10 20", "frame"]]))
+        with (
+            patch.object(osworld_results, "IDS", keys),
+            patch.object(osworld, "pending", return_value=[]),
+        ):
+            records = dict(self.api["ubuntu"](self.root, plan))
+            snapshot = self.root / "ubuntu/freefall/050/result.json"
+            saved = json.loads(snapshot.read_bytes())
+            for invalid in (dict(interface="unknown"), dict(recordings=[{"file": "desktop.mp4"}])):
+                snapshot.write_text(json.dumps({**saved, **invalid}))
+                with self.assertRaises(ValueError):
+                    dict(self.api["ubuntu"](self.root, plan))
+        self.assertNotIn("input_mode", records["050"]["trial"])
+        trial = records["084"]["trial"]
+        self.assertEqual(trial["input_mode"], "direct-v3")
+        section = dict(baseline="approved", records=records)
+        result = compare(reference, section, revision=REV)
+        self.assertEqual(result["samples"][1], dict(skydive=0.4, freefall=0.06))
+        for mode in ("live-guest-v1", "direct-v1"):
+            trial["input_mode"] = mode
+            compare(reference, section)
+            with self.assertRaises(ValueError):
+                compare(reference, section, revision=REV)
+        trial["input_mode"] = "unknown"
+        with self.assertRaises(ValueError):
+            compare(reference, section)
+
     def test_intact_old_browser_cache_requires_exact_review(self):
         import json
+
         from harness.record_io import canonical_json_sha256 as sha
 
         path = self.root / "case.json"
@@ -56,7 +131,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(cached(path, {}, "a", "input", "new", row["digest"])[0], row["result"])
 
     def test_mac_recovery_requires_reviewed_digest_or_current_executor(self):
-        import hashlib, json, runpy
+        import hashlib
+        import json
+        import runpy
         from pathlib import Path
 
         folder = self.root / "mac/lookup/freefall"
@@ -85,6 +162,7 @@ class ExportTests(unittest.TestCase):
 
     def test_completed_levels_do_not_override_failed_input_or_missing_end(self):
         import json
+
         from livestage.game_session import check_log, session_digest
 
         folder = self.root / "game"
@@ -117,3 +195,35 @@ class ExportTests(unittest.TestCase):
         log(pages + pages + [end])
         with self.assertRaisesRegex(ValueError, "Unverified"):
             list(self.api["game"](self.root))
+
+
+class MethodIsolationTests(unittest.TestCase):
+    def test_fingerprint_depends_on_task_and_prompt_not_score(self):
+        from livestage.comparison import input_digest
+
+        row = dict(id="A", arm="typed", prompt="Click OK", free=False)
+        study = SimpleNamespace(kind="browser", rows=[row])
+        before = input_digest(study)
+        row["free"] = True
+        self.assertEqual(input_digest(study), before)
+        row["prompt"] = "Click Cancel"
+        self.assertNotEqual(input_digest(study), before)
+
+    def test_reject_wrong_voice_profile_even_with_valid_release(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from livestage.comparison import HYBRID, LEGACY_REV, load
+        from livestage.freefall_profile import GEMINI_FALLBACK, LUNA, REV
+
+        with TemporaryDirectory() as root:
+            p = Path(root) / "cohort.json"
+            for revision, live in [
+                (LEGACY_REV, HYBRID),
+                (REV, GEMINI_FALLBACK),
+                (REV, dict(HYBRID, audio=HYBRID["actions"])),
+            ]:
+                p.write_text(json.dumps(dict(revision=revision, live=live, planner=LUNA)))
+                with self.assertRaisesRegex(ValueError, "Unknown release"):
+                    list(load([], p))

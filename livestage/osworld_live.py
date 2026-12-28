@@ -4,8 +4,21 @@ import asyncio
 import base64
 import hashlib
 import json
+import subprocess
 import time
 from contextlib import asynccontextmanager
+from functools import lru_cache
+
+
+@lru_cache
+def video_sync(ffmpeg):
+    """Ubuntu 22.04 ships FFmpeg 4.4, before the per-stream fps_mode option."""
+    help_text=subprocess.check_output([ffmpeg,"-hide_banner","-h","full"],timeout=10,env={},stderr=subprocess.STDOUT)
+    if b"-fps_mode" in help_text:
+        return "-fps_mode","vfr"
+    if b"-vsync" in help_text:
+        return "-vsync","vfr"
+    raise RuntimeError("FFmpeg must support variable frame rate")
 
 
 class DesktopFeed:
@@ -50,17 +63,18 @@ class DesktopFeed:
             self.updated.clear()
             frame = self.latest
             async with asyncio.timeout(5):
-                await page.evaluate(
-                    """async jpeg=>{
-                const next=new Image();
-                next.src="data:image/jpeg;base64,"+jpeg;
-                await next.decode();
-                if(next.naturalWidth!==1920 || next.naturalHeight!==1080)
-                    throw Error("Unexpected desktop size");
-                img.src=next.src
-            }""",
-                    frame,
-                )
+                if page is not None:
+                    await page.evaluate(
+                        """async jpeg=>{
+                    const next=new Image();
+                    next.src="data:image/jpeg;base64,"+jpeg;
+                    await next.decode();
+                    if(next.naturalWidth!==1920 || next.naturalHeight!==1080)
+                        throw Error("Unexpected desktop size");
+                    img.src=next.src
+                }""",
+                        frame,
+                    )
                 encoder.write(base64.b64decode(frame, validate=True))
                 await encoder.drain()
             times.append(time.monotonic())
@@ -80,8 +94,7 @@ class DesktopFeed:
             "30",
             "-i",
             "pipe:0",
-            "-fps_mode",
-            "vfr",
+            *video_sync(ffmpeg),
             "-c:v",
             "libx264",
             "-preset",
@@ -332,40 +345,105 @@ def osworld_brain(base):
     return UbuntuBrain
 
 
+PLANNER_POLICY = "blank-feedback-v1"
+
+
+def compatible_planner(record):
+    """Preserve earlier direct trials only when recovery could not affect them."""
+    if not isinstance(record.get("blank_turns"), list):
+        return False
+    if "planner_policy" in record:
+        return record["planner_policy"] == PLANNER_POLICY
+    return not record["blank_turns"] and record.get("status") not in {
+        "empty_response",
+        "message_limit",
+    }
+
+
 def osworld_planner(provider, telemetry=None, *, recover_empty=True):
-    """Retry one completed, empty Responses turn before any commands reach Brain."""
+    """Recover empty planning turns only before any command reaches Brain."""
 
     class Planner(provider):
         async def stream(self, *args, **kwargs):
             from contextlib import aclosing
+            from dataclasses import is_dataclass, replace
 
             import httpx
 
-            blank = False
+            original = args[0] if args else kwargs.get("messages")
+            user = original[-1] if isinstance(original, list) and original else None
+            repairable = (
+                is_dataclass(user)
+                and getattr(user, "role", None) == "user"
+                and isinstance(getattr(user, "content", None), str)
+            )
+            blank = 0
+            reminders = (
+                "The previous reply contained no text. No input was sent. Return the next command in the requested format.",
+                "Still no command received. Give one command line for the current screen, or report the blocker using the task protocol.",
+            )
             for attempt in range(3):
                 started = False
                 prefix = ""
                 try:
-                    async with aclosing(super().stream(*args, **kwargs)) as response:
-                        async for chunk in response:
-                            if not started:
-                                prefix += chunk
-                                if not prefix.strip():
-                                    continue
-                                started = True
-                                chunk = prefix
-                            yield chunk
+                    limited = False
+                    try:
+                        async with aclosing(super().stream(*args, **kwargs)) as response:
+                            async for chunk in response:
+                                if not started:
+                                    prefix += chunk
+                                    if not prefix.strip():
+                                        continue
+                                    started = True
+                                    chunk = prefix
+                                yield chunk
+                    except Exception as exc:
+                        # The pinned Responses providers expose this reason only in the error.
+                        if (
+                            started
+                            or str(exc)
+                            != "OpenAI Responses: response.incomplete: {'reason': 'max_messages'}"
+                        ):
+                            raise
+                        from freefall.providers.base import ProviderError
+
+                        if (
+                            not isinstance(exc, ProviderError)
+                            or not recover_empty
+                            or not repairable
+                            or attempt == 2
+                        ):
+                            raise
+                        limited = True
                     if started:
                         return
-                    # Only response.completed sets usage. Never treat [DONE] alone,
-                    # a refusal, or an interrupted stream as a completed blank.
+                    # A bare [DONE] has no usage and cannot establish completion.
                     used = getattr(getattr(self, "timing", None), "output_tokens", None)
-                    retry = recover_empty and used is not None and not blank and attempt < 2
+                    retry = (
+                        recover_empty
+                        and (limited or used is not None)
+                        and blank < (2 if repairable else 1)
+                        and attempt < 2
+                    )
                     if telemetry is not None:
-                        telemetry.event("blank_turn", output_tokens=used, retry=retry)
+                        telemetry.event(
+                            "blank_turn",
+                            output_tokens=used,
+                            retry=retry,
+                            **({"reason": "max_messages"} if limited else {}),
+                        )
                     if not retry:
                         return
-                    blank = True
+                    if repairable:
+                        messages = [
+                            *original[:-1],
+                            replace(user, content=user.content + "\n" + reminders[blank]),
+                        ]
+                        if args:
+                            args = (messages, *args[1:])
+                        else:
+                            kwargs["messages"] = messages
+                    blank += 1
                 except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
                     if started or attempt == 2:
                         raise
@@ -374,7 +452,7 @@ def osworld_planner(provider, telemetry=None, *, recover_empty=True):
     return Planner
 
 
-def osworld_decider(provider, telemetry, *, first_timeout=4.5):
+def osworld_decider(provider, telemetry):
     """Retry transient read-only checks within Freefall's own decision deadline."""
     class Decisions(provider):
         async def decide(self, *args, **kwargs):
@@ -383,10 +461,8 @@ def osworld_decider(provider, telemetry, *, first_timeout=4.5):
             for attempt in range(2):
                 start = time.monotonic()
                 try:
-                    # Brain owns the 8 s deadline. Reserve time for a new
-                    # connection if a read stalls, without extending that budget.
-                    async with asyncio.timeout(first_timeout if not attempt else None):
-                        return await super().decide(*args, **kwargs)
+                    # Freefall owns the deadline. A pending read is not a network failure.
+                    return await super().decide(*args, **kwargs)
                 except (Exception, asyncio.CancelledError) as exc:
                     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
                     retry = not attempt and (

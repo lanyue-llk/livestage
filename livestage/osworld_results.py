@@ -5,8 +5,9 @@ import json
 import os
 from pathlib import Path
 
-from .osworld import RELEASE, numeric_score, pending
+from .osworld import DIRECT_INTERFACE, RELEASE, numeric_score, pending
 
+INPUT_MODES = {"live-guest-v1", "direct-v1", DIRECT_INTERFACE}
 PRODUCTS = ("skydive", "freefall")
 IDS = [f"{i:03}" for i in range(1, 109)]
 STOPS = {
@@ -32,7 +33,7 @@ def check_trial(record, product):
     if product == "freefall":
         keys.add("max_tokens")
         if isinstance(record, dict) and "input_mode" in record:
-            if record["input_mode"] != "live-guest-v1":
+            if record["input_mode"] not in INPUT_MODES:
                 raise ValueError("Unknown input mode")
             keys.add("input_mode")
             if "decision_errors" in record:
@@ -46,7 +47,9 @@ def check_trial(record, product):
                 raise ValueError("Invalid approval count")
     if not isinstance(record, dict) or set(record) != keys:
         raise ValueError("Unexpected trial fields")
-    if not 0 <= numeric_score(record) <= 1 or record["status"] not in STOPS:
+    # Freefall can leave a graded desktop even when its own verifier cannot confirm completion.
+    stops = STOPS | {"unverified", "stuck"} if product == "freefall" else STOPS
+    if not 0 <= numeric_score(record) <= 1 or record["status"] not in stops:
         raise ValueError("Invalid score or terminal reason")
     if product == "freefall":
         if record["model"] != "gpt-6-luna" or record["max_tokens"] not in (4096, 16384):
@@ -88,13 +91,15 @@ def public_trial(result, steps):
         model=result["model"],
     )
     if result["product"] == "freefall":
+        if "interface" in result and result["interface"] not in INPUT_MODES:
+            raise ValueError("Unknown input mode")
         # Early trials used the original 4,096-token executor before explicit logging.
         if (
             result.get("keyboard") == "guest-v1"
             and result.get("decider") == "openai:gpt-6-luna"
             and result.get("recordings")
         ):
-            record["input_mode"] = "live-guest-v1"
+            record["input_mode"] = result.get("interface","live-guest-v1")
             counts = result.get("decisions", {})
             if any(name in counts for name in ("step_done", "needs_replan", "errors")):
                 record["decision_errors"] = counts.get("errors", 0)

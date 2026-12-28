@@ -108,9 +108,15 @@ def valid(
 ):
     if not isinstance(cmd, str):
         return False
+    if direct and cmd.startswith("editor-text "):
+        from livestage.freefall_mac import editor_input
+        try:
+            return len(cmd)<=2750 and editor_input(base64.b64decode(cmd[12:],validate=True).decode())
+        except ValueError:
+            return False
     if direct and cmd.startswith(("cmdclick ", "shiftclick ", "triple ")):
         return valid("click " + cmd.split(" ", 1)[1])
-    if direct and cmd in {"info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
+    if direct and cmd in {"finder-back", "finder-forward", "info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
         return True
     if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
         return True
@@ -1007,7 +1013,7 @@ def planner_error(error):
 def input_timeout(command):
     if command.startswith("url "):
         return 12 + len(command[4:]) * 0.05
-    return 35 if command.startswith("source ") else 12
+    return 35 if command.startswith(("source ","editor-text ")) else 12
 
 
 DRAIN_TIMEOUT = max(input_timeout("source "), input_timeout("url " + "a" * 256)) + 1 + 15 + 2
@@ -1075,7 +1081,7 @@ async def free(page, request):
         decider=d,
         ring=ring,
         executor=Sink(DryRunBackend(), clock, ks, live=True),
-        gate=SafetyGate(d, live=True),
+        gate=SafetyGate(d, live=True, confirmations=False),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=25, max_seconds=100, max_tokens=4096, dry_run=False),
@@ -1113,7 +1119,7 @@ def prepare_voice(tmp, src):
     prompt = (
         "Complete the task in the remote Mac shown inside this Chrome page. "
         "Use only the page buttons, its Send text field and the embedded screenshot. "
-        "Never use host apps, shortcuts, system commands, other tabs or sites. Click Finish when done."
+        "Keep this host Chrome tab in front. Do not use host shortcuts, host system commands or other host apps or tabs. Inside the embedded desktop you may switch browser tabs and use the sites required by the task. Click Finish when done."
     )
     subprocess.run(
         ["/usr/bin/say", "-v", "Samantha", "-o", tmp / "input.aiff", prompt], check=True, timeout=20
@@ -1232,7 +1238,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
             guest.check_lease()
             if metrics is not None and signin and cmd.startswith("move "):
                 cmd = cmd.replace("move ", "hover ", 1)
-            if metrics is not None and suite == "transfers" and cmd in ("copy", "paste"):
+            if metrics is not None and suite in ("finder", "transfers") and cmd in ("copy", "paste"):
                 if await asyncio.to_thread(guest.front) != "Finder":
                     cmd = "note-" + cmd
             if (station or suite == "workspace" or metrics is not None and suite not in (
@@ -1279,6 +1285,10 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 # Guest.swift injects up to 512 characters at 50 ms per key.
                 result = await read(input_timeout(cmd))
             if result == "unavailable":
+                if metrics is not None:
+                    metrics.setdefault("unavailable_targets", []).append(
+                        {"operation": cmd.split()[0], "front": await asyncio.to_thread(guest.front)}
+                    )
                 return None
             if result != "ok":
                 raise RuntimeError("Rejected guest operation")
@@ -1296,6 +1306,9 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
         actions.append([round(time.monotonic() - start, 3), cmd, hashlib.sha256(raw).hexdigest()])
         return data
 
+    from livestage.skydive_review import Review
+
+    review = Review()
     def launch(action):
         launcher_env = dict(ENV, LIVESTAGE_FOREGROUND=os.getenv("LIVESTAGE_FOREGROUND", ""))
         return subprocess.check_output(
@@ -1374,6 +1387,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 await voice_start(launcher, launch)
             elif launch("remote") != "submitted":
                 raise RuntimeError("Not submitted")
+            await review.start(page, launch)
             deadline = time.monotonic() + 105
             try:
                 await page.wait_for_function("window.done===true", timeout=105000)
@@ -1399,6 +1413,16 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 return base64.b64decode(raw.strip(),validate=True)
 
             async def focus():
+                for delay in (0,0.12,0.3):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    target=await read_focus()
+                    if target:
+                        return target
+                    if signin:
+                        return None
+
+            async def read_focus():
                 if signin:
                     return None
                 async with channel:
@@ -1443,9 +1467,12 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
     finally:
         closed = True
         try:
-            if launcher and Path("skydive.active").exists():
-                launch("stop")
-                Path("skydive.active").unlink()
+            try:
+                await review.finish()
+            finally:
+                if launcher and Path("skydive.active").exists():
+                    launch("stop")
+                    Path("skydive.active").unlink()
         finally:
             try:
                 if pipe is not None:
@@ -1459,7 +1486,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 await page.context.close()
 
 
-def build_profile(suite, product, *, official=False):
+def build_profile(suite, product, *, official=False, revision=None):
     sky = product == "skydive"
     src = HERE.parents[1] / "livestage" / "Launcher.swift"
     assets = [HERE / x for x in ("Guest.swift", "remote.html", "remote.py", suite + ".tsv")]
@@ -1483,7 +1510,7 @@ def build_profile(suite, product, *, official=False):
     if suite == "signin":
         assets.extend([HERE / "fresh.py", HERE / "signin.py"])
     if sky:
-        assets.append(src)
+        assets.extend([src, src.with_name("skydive_review.py")])
         if suite == "workspace":
             assets.append(src.with_name("Voice.swift"))
     profile = dict(
@@ -1498,9 +1525,9 @@ def build_profile(suite, product, *, official=False):
 
         if sky:
             raise ValueError("Expected Freefall guest")
-        profile.update(version=REV+" "+MODEL,input="guest-direct",decider=MODEL,
-                       fps=4,max_turns=25,max_seconds=100,max_tokens=4096)
-        for name in ("freefall_mac.py","freefall_profile.py"):
+        profile.update(version=(revision or REV)+" "+MODEL,input="guest-direct",decider=MODEL,
+                       fps=4,max_turns=25,max_seconds=100,max_tokens=4096,confirmation_policy="unattended-v1")
+        for name in ("freefall_mac.py", "freefall_profile.py", "osworld_live.py"):
             profile["code"][name]=hashlib.sha256(src.with_name(name).read_bytes()).hexdigest()
     return profile
 
@@ -1826,7 +1853,9 @@ async def main(args):
     if getattr(args,"official",False):
         if sky or not args.case or args.prior_profile:
             raise ValueError("Requires a single disposable guest with Freefall")
-        profile=build_profile(args.suite,args.product,official=True)
+        from livestage.freefall_profile import desktop_revision, settings
+        settings(desktop=True)
+        profile=build_profile(args.suite,args.product,official=True,revision=desktop_revision())
     print("Profile", sign(profile), flush=True)
     with ExitStack() as stack:
         lock = stack.enter_context((root / "desktop.lock").open("a"))

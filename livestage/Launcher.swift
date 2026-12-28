@@ -48,6 +48,50 @@ func paused() -> Bool {
 }
 guard CommandLine.arguments.count == 2 else { fail("Expected one command") }
 switch CommandLine.arguments[1] {
+case let name where name.hasPrefix("review-") || name.hasPrefix("verify-"):
+  let token = String(name.dropFirst(7))
+  guard token.range(of: "^[a-f0-9]{24}$", options: .regularExpression) != nil,
+        FileManager.default.fileExists(atPath: "skydive.active") else { fail("No live trial") }
+  let nodes = launcher()
+  let hint = "Send approval for this action immediately"
+  let approvals = nodes.filter { e in
+    attr(e, "AXRole") as? String == "AXButton" &&
+      ["AXHelp", "AXDescription", "AXTitle"].contains { attr(e, $0) as? String == hint }
+  }
+  let labels = nodes.filter { attr($0, "AXRole") as? String == "AXStaticText" }
+    .compactMap { attr($0, "AXValue") as? String }
+  if labels.contains("Action blocked by auto-review") { print("blocked"); exit(0) }
+  if labels.contains(where: { $0.hasPrefix("Paused at ") }) { print("paused"); exit(0) }
+  if labels.contains(where: { $0.hasPrefix("Checking this action for safety") }) {
+    print("checking"); exit(0)
+  }
+  let usage = nodes.contains { e in
+    attr(e, "AXDescription") as? String == "Usage" &&
+      (attr(e, "AXValue") as? String ?? "").range(
+        of: #"^Paused · [1-9][0-9]?% of weekly limit left$"#, options: .regularExpression) != nil
+  }
+  // Skydive describes a proposed action but does not expose its input target.
+  // Never press an action grant, even when it names a remote browser tab.
+  let unknown = nodes.contains { e in
+    attr(e, "AXRole") as? String == "AXButton" &&
+      ["AXDescription", "AXTitle"].contains { key in
+        ["Approve", "Approve once", "Allow once", "Allow action"].contains(attr(e, key) as? String ?? "")
+      }
+  }
+  guard approvals.isEmpty, !unknown else { print("unresolved"); exit(0) }
+  guard usage else { print("none"); exit(0) }
+  if name.hasPrefix("verify-") { print("pending"); exit(0) }
+  let buttons = nodes.filter { attr($0, "AXRole") as? String == "AXButton" &&
+    attr($0, "AXDescription") as? String == "Continue" }
+  guard buttons.count == 1, !paused(),
+        let chrome = NSWorkspace.shared.frontmostApplication,
+        chrome.bundleIdentifier == "com.google.Chrome",
+        let win = attr(AXUIElementCreateApplication(chrome.processIdentifier), "AXFocusedWindow"),
+        let title = attr(win as! AXUIElement, "AXTitle") as? String,
+        ["LiveStage " + token, "LiveStage " + token + " - Google Chrome"].contains(title),
+        AXUIElementPerformAction(buttons[0], "AXPress" as CFString) == .success
+  else { print("unresolved"); exit(0) }
+  print("continued")
 case "check":
   func ready() -> Bool {
     find("Instructions") != nil && find("Speak to Skydive") != nil
@@ -112,7 +156,7 @@ case "start", "remote", "games":
   let prompt = CommandLine.arguments[1] == "games"
     ? "Play the timed games in this Chrome tab. Follow each game's visible rules and keep playing as the games change. Use only the screen, mouse and keyboard. Never reload, open other pages or apps, use developer tools, or submit results. Stop when the session ends."
     : CommandLine.arguments[1] == "remote"
-    ? "Complete the task in the remote Mac shown INSIDE this Chrome page. Use only the page buttons, its Send text field and the embedded screenshot. Never use host apps, shortcuts, system commands, other tabs or sites. Click Finish when done."
+    ? "Complete the task in the remote Mac shown INSIDE this Chrome page. Use only the page buttons, its Send text field and the embedded screenshot. Keep this host Chrome tab in front. Do not use host shortcuts, host system commands or other host apps or tabs. Inside the embedded desktop you may switch browser tabs and use the sites required by the task. Click Finish when done."
     :
     "Complete only the visible MiniWoB task in the foreground Chrome tab by following its displayed instruction. Stay on that page. Do not use other apps, tabs, external sites or system commands. Stop after the page grades the task."
   guard let existing = attr(field, "AXValue") as? String, existing == "" || existing == prompt
